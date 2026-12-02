@@ -8,6 +8,65 @@ import re
 
 from ipywidgets import interact, widgets, fixed
 
+def _check_aligned_grid(
+    aligned_to_medoid,
+    params,
+    grid,
+    section_names=None,
+):
+    """Validate a shared coordinate grid and selected section arrays."""
+    params = list(params)
+    grid = np.asarray(grid, dtype=float)
+
+    names = (
+        list(aligned_to_medoid)
+        if section_names is None
+        else list(section_names)
+    )
+
+    if not params or len(set(params)) != len(params):
+        raise ValueError(
+            "params must contain unique parameter names."
+        )
+
+    if (
+        grid.ndim != 1
+        or grid.size == 0
+        or not np.all(np.isfinite(grid))
+        or np.any(np.diff(grid) <= 0)
+    ):
+        raise ValueError(
+            "grid must be finite and strictly increasing."
+        )
+
+    if not names or len(set(names)) != len(names):
+        raise ValueError(
+            "Select at least one section, without duplicates."
+        )
+
+    arrays = {}
+
+    for name in names:
+        if name not in aligned_to_medoid:
+            raise ValueError(f"Unknown section: {name!r}.")
+
+        values = np.asarray(
+            aligned_to_medoid[name],
+            dtype=float,
+        )
+
+        expected_shape = (len(grid), len(params))
+
+        if values.shape != expected_shape:
+            raise ValueError(
+                f"{name}: expected shape {expected_shape}, "
+                f"received {values.shape}."
+            )
+
+        arrays[name] = values
+
+    return params, grid, names, arrays
+
 def make_sections(dfs, section_names, params, skips=None):
     """
     Extract multivariate arrays from Excel sheets.
@@ -976,37 +1035,44 @@ def plot_all_sections_to_medoid(
 def plot_all_warped_param(
     aligned_to_medoid,
     params,
+    grid,
     param_name="Dgeo",
     section_names=None,
     figsize=(12, 5),
     linewidth=1.5,
     alpha=0.8,
 ):
-    param_id = list(params).index(param_name)
+    """Plot aligned values against actual medoid coordinates."""
+    params, grid, names, arrays = _check_aligned_grid(
+        aligned_to_medoid=aligned_to_medoid,
+        params=params,
+        grid=grid,
+        section_names=section_names,
+    )
 
-    if section_names is None:
-        section_names = list(aligned_to_medoid.keys())
+    param_id = params.index(param_name)
+    fig, ax = plt.subplots(figsize=figsize)
 
-    plt.figure(figsize=figsize)
-
-    for name in section_names:
-        y = aligned_to_medoid[name][:, param_id]
-        warp_axis = np.arange(len(y))
-
-        plt.plot(
-            warp_axis,
-            y,
+    for name in names:
+        ax.plot(
+            grid,
+            arrays[name][:, param_id],
             label=name,
             linewidth=linewidth,
             alpha=alpha,
         )
 
-    plt.xlabel("DTW warped coordinate")
-    plt.ylabel(param_name)
-    plt.title(f"All samples warped: {param_name}")
-    plt.legend(loc="upper right")
-    plt.grid(alpha=0.25)
+    ax.set_xlabel("Medoid coordinate")
+    ax.set_ylabel(param_name)
+    ax.set_title(f"All sections aligned: {param_name}")
+    ax.legend(loc="upper right")
+    ax.grid(alpha=0.25)
+
+    fig.tight_layout()
     plt.show()
+
+    return fig, ax
+
 
 def compare_anchor_effect(matrices_no_anchor, matrices_anchor, weight_set="balanced"):
     return matrices_anchor[weight_set] - matrices_no_anchor[weight_set]
@@ -1081,101 +1147,95 @@ def spherical_mean_dec_inc(dec, inc, weights=None, min_count=1):
 def average_selected_aligned_directions(
     aligned_to_medoid,
     params,
+    grid,
     selected_sections=None,
     dec_param="Dgeo",
     inc_param="Igeo",
     min_count=1,
     section_weights=None,
 ):
-    """
-    Row-wise spherical average of Dgeo/Igeo for selected aligned sections.
+    """Compute spherical means indexed by medoid coordinates."""
+    params, grid, names, arrays = _check_aligned_grid(
+        aligned_to_medoid=aligned_to_medoid,
+        params=params,
+        grid=grid,
+        section_names=selected_sections,
+    )
 
-    Parameters
-    ----------
-    aligned_to_medoid : dict
-        Example:
-        {
-            "A": array,
-            "B": array,
-            ...
-        }
-
-    params : list
-        Parameter names corresponding to array columns.
-
-    selected_sections : list or None
-        Sections to average. If None, uses all sections in aligned_to_medoid.
-
-    dec_param, inc_param : str
-        Names of declination and inclination columns.
-
-    min_count : int
-        Minimum number of valid directions required at each row.
-
-    section_weights : dict or None
-        Optional weights, e.g.
-        {"A": 1.0, "B": 0.5, "C": 1.0}
-
-    Returns
-    -------
-    pandas.DataFrame
-        Columns:
-        Dgeo_mean, Igeo_mean, Rbar, n
-    """
-
-    params = list(params)
+    if (
+        not isinstance(min_count, (int, np.integer))
+        or min_count < 1
+    ):
+        raise ValueError(
+            "min_count must be a positive integer."
+        )
 
     dec_id = params.index(dec_param)
     inc_id = params.index(inc_param)
 
-    if selected_sections is None:
-        selected_sections = list(aligned_to_medoid.keys())
+    weights = np.array(
+        [
+            1.0
+            if section_weights is None
+            else section_weights.get(name, 1.0)
+            for name in names
+        ],
+        dtype=float,
+    )
 
-    selected_sections = list(selected_sections)
+    if (
+        not np.all(np.isfinite(weights))
+        or np.any(weights < 0)
+    ):
+        raise ValueError(
+            "Section weights must be finite and nonnegative."
+        )
 
-    n_rows = len(aligned_to_medoid[selected_sections[0]])
-
-    for name in selected_sections:
-        if len(aligned_to_medoid[name]) != n_rows:
-            raise ValueError(
-                f"Section {name!r} has length {len(aligned_to_medoid[name])}, "
-                f"but expected {n_rows}."
-            )
+    if not np.any(weights > 0):
+        raise ValueError(
+            "At least one section weight must be positive."
+        )
 
     rows = []
 
-    for i in range(n_rows):
-        decs = []
-        incs = []
-        weights = []
-
-        for name in selected_sections:
-            arr = aligned_to_medoid[name]
-
-            decs.append(arr[i, dec_id])
-            incs.append(arr[i, inc_id])
-
-            if section_weights is None:
-                weights.append(1.0)
-            else:
-                weights.append(section_weights.get(name, 1.0))
-
-        mean_dec, mean_inc, Rbar, n = spherical_mean_dec_inc(
-            decs,
-            incs,
-            weights=weights,
-            min_count=min_count,
+    for i in range(len(grid)):
+        decs = np.array(
+            [arrays[name][i, dec_id] for name in names]
+        )
+        incs = np.array(
+            [arrays[name][i, inc_id] for name in names]
         )
 
-        rows.append({
-            "index": i,
-            f"{dec_param}_mean": mean_dec,
-            f"{inc_param}_mean": mean_inc,
-            "Rbar": Rbar,
-            "n": n,
-        })
+        mean_dec, mean_inc, rbar, count = (
+            spherical_mean_dec_inc(
+                decs,
+                incs,
+                weights=weights,
+                min_count=min_count,
+            )
+        )
 
-    return pd.DataFrame(rows).set_index("index")
+        rows.append(
+            (mean_dec, mean_inc, rbar, count)
+        )
+
+    result = pd.DataFrame(
+        rows,
+        columns=[
+            f"{dec_param}_mean",
+            f"{inc_param}_mean",
+            "Rbar",
+            "n",
+        ],
+        index=pd.Index(
+            grid,
+            name="medoid_coordinate",
+        ),
+    )
+
+    result["n"] = result["n"].astype(int)
+
+    return result
 
 def spherical_mean_dec_inc(dec, inc, weights=None, min_count=1):
     """
@@ -1330,85 +1390,264 @@ def collapse_to_medoid_grid(
 
 def export_res(
     fname,
-    mean_directions,
-    warped_to_medoid,
-    section_names,
+    aligned_to_medoid,
     params,
-    sections=None,
-    dec_param="Dgeo",
-    inc_param="Igeo",
+    grid,
+    mean_directions=None,
+    section_names=None,
 ):
-    section_names = list(section_names)
-    params = list(params)
+    """Export current aligned arrays on their shared coordinate grid."""
+    params, grid, names, arrays = _check_aligned_grid(
+        aligned_to_medoid=aligned_to_medoid,
+        params=params,
+        grid=grid,
+        section_names=section_names,
+    )
 
-    if len(warped_to_medoid) == 0:
-        raise ValueError("warped_to_medoid is empty. Nothing to export.")
-
-    first_other = next(iter(warped_to_medoid))
-    medoid_name = warped_to_medoid[first_other]["medoid_name"]
-
-    if sections is not None:
-        n_medoid_rows = len(sections[medoid_name])
-    else:
-        max_idx = max(
-            np.max(warped_to_medoid[name]["medoid_idx"])
-            for name in warped_to_medoid
+    if mean_directions is not None and "Mean" in names:
+        raise ValueError(
+            "'Mean' is reserved for the mean-results sheet."
         )
-        n_medoid_rows = int(max_idx) + 1
 
-    sheets = {}
+    tables = {}
 
-    for name in section_names:
+    for name in names:
+        frame = pd.DataFrame(
+            arrays[name],
+            columns=params,
+        )
 
-        if name == medoid_name:
-            if sections is not None:
-                data = np.asarray(sections[medoid_name], dtype=float)
-            else:
-                data = collapse_to_medoid_grid(
-                    medoid_idx=warped_to_medoid[first_other]["medoid_idx"],
-                    values=warped_to_medoid[first_other]["medoid_values"],
-                    n_medoid_rows=n_medoid_rows,
-                    params=params,
-                    dec_param=dec_param,
-                    inc_param=inc_param,
-                )
+        frame.insert(
+            0,
+            "medoid_coordinate",
+            grid,
+        )
 
-        else:
-            if name not in warped_to_medoid:
-                print(f"Skipping {name}: not found in warped_to_medoid")
-                continue
-
-            data = collapse_to_medoid_grid(
-                medoid_idx=warped_to_medoid[name]["medoid_idx"],
-                values=warped_to_medoid[name]["other_values"],
-                n_medoid_rows=n_medoid_rows,
-                params=params,
-                dec_param=dec_param,
-                inc_param=inc_param,
-            )
-
-        df = pd.DataFrame(data, columns=params)
-        df.insert(0, "medoid_grid_index", np.arange(n_medoid_rows))
-
-        sheets[name] = df
+        tables[name] = frame
 
     if mean_directions is not None:
-        mean_df = mean_directions.copy()
+        if (
+            len(mean_directions) != len(grid)
+            or not np.array_equal(
+                mean_directions.index.to_numpy(),
+                grid,
+            )
+        ):
+            raise ValueError(
+                "mean_directions must use grid as its index. "
+                "Recompute it with grid=grid."
+            )
 
-        if "medoid_grid_index" not in mean_df.columns:
-            mean_df.insert(0, "medoid_grid_index", mean_df.index)
+        frame = mean_directions.copy()
+        frame.index = pd.Index(
+            grid,
+            name="medoid_coordinate",
+        )
 
-        sheets["Mean"] = mean_df
+        tables["Mean"] = frame.reset_index()
 
-    if len(sheets) == 0:
-        raise ValueError("No sheets were prepared. Nothing to export.")
+    used_names = set()
 
-    used_sheet_names = set()
+    with pd.ExcelWriter(
+        fname,
+        engine="openpyxl",
+    ) as writer:
+        for name, frame in tables.items():
+            frame.to_excel(
+                writer,
+                sheet_name=safe_sheet_name(
+                    name,
+                    used_names,
+                ),
+                index=False,
+            )
 
-    with pd.ExcelWriter(fname, engine="openpyxl") as writer:
-        for name, df in sheets.items():
-            sheet_name = safe_sheet_name(name, used_sheet_names)
-            df.to_excel(writer, sheet_name=sheet_name, index=False)
+    print(
+        f"Exported {len(tables)} sheets "
+        f"with {len(grid)} rows each."
+    )
 
-    print(f"Exported {len(sheets)} sheets to {fname}")
+import numpy as np
+
+
+def project_all_to_medoid_controlled(
+    sections, params, pair_alignments, medoid, anchors_by_pair=None,
+    fidelity=0.5, smoothing=0.0, circular_params=("Dgeo",),
+):
+    """Return a shared grid, aligned arrays, and original sample positions."""
+    if not np.isfinite(fidelity) or not 0 < fidelity <= 1:
+        raise ValueError("fidelity must be in (0, 1].")
+    if not np.isfinite(smoothing) or not 0 <= smoothing <= 1:
+        raise ValueError("smoothing must be in [0, 1].")
+
+    params = list(params)
+    arrays = {
+        name: np.array(a, dtype=float, copy=True)
+        for name, a in sections.items()
+    }
+    if medoid not in arrays:
+        raise ValueError("medoid is absent from sections.")
+    if any(
+        a.ndim != 2 or a.shape[1] != len(params) or len(a) < 2
+        for a in arrays.values()
+    ):
+        raise ValueError("Each section needs shape (n >= 2, len(params)).")
+
+    n_ref = len(arrays[medoid])
+    positions = {medoid: np.arange(n_ref, dtype=float)}
+
+    # Place each original sample on a continuous medoid axis.
+    for name, values in arrays.items():
+        if name == medoid:
+            continue
+
+        ri, si, _ = get_pair_alignment(
+        pair_alignments, medoid, name
+        )
+        ri, si = np.asarray(ri), np.asarray(si)
+
+        if (
+            len(ri) != len(si) or len(ri) == 0
+            or np.any(ri < 0) or np.any(ri >= n_ref)
+            or np.any(si < 0) or np.any(si >= len(values))
+            or np.any(np.diff(ri) < 0) or np.any(np.diff(si) < 0)
+        ):
+            raise ValueError(f"Invalid DTW path for {name}.")
+
+        counts = np.bincount(si, minlength=len(values))
+        if np.any(counts == 0):
+            raise ValueError(f"DTW path omits samples in {name}.")
+
+        target = (
+            np.bincount(si, weights=ri, minlength=len(values))
+            / counts
+        )
+        anchors = get_pair_anchors(
+    medoid, name, n_ref, len(values), anchors_by_pair
+)
+
+        x = np.empty(len(values))
+        for (r0, s0), (r1, s1) in zip(anchors[:-1], anchors[1:]):
+            if not (
+                np.any((ri == r0) & (si == s0))
+                and np.any((ri == r1) & (si == s1))
+            ):
+                raise ValueError(
+                    f"Anchor is absent from the path for {name}."
+                )
+
+            baseline = np.linspace(r0, r1, s1 - s0 + 1)
+            local = np.clip(target[s0:s1 + 1], r0, r1)
+            x[s0:s1 + 1] = (
+                (1 - fidelity) * local + fidelity * baseline
+            )
+
+        for r, s in anchors:
+            x[s] = r
+
+        if np.any(np.diff(x) <= 0):
+            raise ValueError(
+                "Increase fidelity to obtain distinct positions."
+            )
+        positions[name] = x
+
+    # Include every sample position instead of forcing everything
+    # into the original, coarser medoid grid.
+    grid = np.unique(np.concatenate(list(positions.values())))
+
+    def smooth_and_resample(x, z, amount):
+        z = np.array(z, dtype=float, copy=True)
+        valid = np.all(np.isfinite(z), axis=1)
+
+        if amount:
+            original = z.copy()
+            for j in np.flatnonzero(valid):
+                ids = np.array([j])
+                weights = np.array([2.0])
+
+                if j > 0 and valid[j - 1]:
+                    ids = np.r_[j - 1, ids]
+                    weights = np.r_[1.0, weights]
+                if j + 1 < len(z) and valid[j + 1]:
+                    ids = np.r_[ids, j + 1]
+                    weights = np.r_[weights, 1.0]
+
+                local = np.average(
+                    original[ids], axis=0, weights=weights
+                )
+                z[j] = (
+                    (1 - amount) * original[j] + amount * local
+                )
+
+        out = np.full((len(grid), z.shape[1]), np.nan)
+        for j in np.flatnonzero(valid):
+            out[np.searchsorted(grid, x[j])] = z[j]
+
+        # Only interpolate between adjacent valid source samples.
+        for j in np.flatnonzero(valid[:-1] & valid[1:]):
+            mask = (grid > x[j]) & (grid < x[j + 1])
+            t = (
+                (grid[mask] - x[j]) / (x[j + 1] - x[j])
+            )[:, None]
+            out[mask] = (1 - t) * z[j] + t * z[j + 1]
+
+        return out
+
+    aligned = {}
+    direction_ids = (
+        [params.index("Dgeo"), params.index("Igeo")]
+        if "Dgeo" in params and "Igeo" in params else []
+    )
+
+    for name, values in arrays.items():
+        x = positions[name]
+        amount = 0.0 if name == medoid else smoothing
+        out = np.full((len(grid), len(params)), np.nan)
+
+        if direction_ids:
+            d, inc = np.deg2rad(values[:, direction_ids]).T
+            vectors = np.column_stack([
+                np.cos(inc) * np.cos(d),
+                np.cos(inc) * np.sin(d),
+                np.sin(inc),
+            ])
+            v = smooth_and_resample(x, vectors, amount)
+            valid = np.linalg.norm(v, axis=1) > 1e-12
+
+            out[valid, direction_ids[0]] = np.rad2deg(
+                np.arctan2(v[valid, 1], v[valid, 0])
+            ) % 360
+            out[valid, direction_ids[1]] = np.rad2deg(
+                np.arctan2(
+                    v[valid, 2],
+                    np.hypot(v[valid, 0], v[valid, 1]),
+                )
+            )
+
+        for k, param in enumerate(params):
+            if k in direction_ids:
+                continue
+
+            if param in circular_params:
+                angle = np.deg2rad(values[:, k])
+                z = np.column_stack([
+                    np.cos(angle), np.sin(angle)
+                ])
+                v = smooth_and_resample(x, z, amount)
+                valid = np.linalg.norm(v, axis=1) > 1e-12
+                out[valid, k] = np.rad2deg(
+                    np.arctan2(v[valid, 1], v[valid, 0])
+                ) % 360
+            else:
+                out[:, k] = smooth_and_resample(
+                    x, values[:, k:k + 1], amount
+                )[:, 0]
+
+        if amount == 0:
+            # Preserve exact observations, including missing values.
+            out[np.searchsorted(grid, x)] = values
+
+        aligned[name] = out
+
+    return grid, aligned, positions
     
